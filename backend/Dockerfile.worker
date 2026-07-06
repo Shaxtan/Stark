@@ -1,0 +1,24 @@
+# ─────────────────────────────────────────────────────────────
+# STARK — Worker image (arq workers: News agent + reflection job)
+# Stateless — scale horizontally with `--scale worker=N`.
+# ─────────────────────────────────────────────────────────────
+FROM python:3.12-slim AS base
+
+ENV PYTHONUNBUFFERED=1 \
+    PYTHONDONTWRITEBYTECODE=1 \
+    PIP_NO_CACHE_DIR=1 \
+    PYTHONPATH=/app
+
+WORKDIR /app
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    build-essential \
+    && rm -rf /var/lib/apt/lists/*
+
+# Hatchling needs pyproject.toml, README.md, and the package sources to build
+# the wheel — copy the whole project before `pip install .`.
+COPY . .
+RUN pip install --upgrade pip && pip install .
+
+# Entrypoint runs the arq worker (see scripts/run_worker.py)
+CMD ["python", "-m", "scripts.run_worker"]

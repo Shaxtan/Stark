@@ -1,0 +1,30 @@
+# ─────────────────────────────────────────────────────────────
+# STARK — API control plane image (FastAPI + APScheduler + CEO graph)
+# ─────────────────────────────────────────────────────────────
+FROM python:3.12-slim AS base
+
+ENV PYTHONUNBUFFERED=1 \
+    PYTHONDONTWRITEBYTECODE=1 \
+    PIP_NO_CACHE_DIR=1 \
+    PYTHONPATH=/app
+
+WORKDIR /app
+
+# System deps (build tooling for asyncpg/argon2 wheels if needed)
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    build-essential curl \
+    && rm -rf /var/lib/apt/lists/*
+
+# The build backend (Hatchling) needs pyproject.toml, README.md, AND the package
+# source directories listed in [tool.hatch.build.targets.wheel] to build the
+# wheel. So the whole project must be present before `pip install .`.
+COPY . .
+RUN pip install --upgrade pip && pip install .
+
+EXPOSE 8000
+
+# Healthcheck hits the control-plane liveness route
+HEALTHCHECK --interval=15s --timeout=5s --retries=5 \
+    CMD curl -fsS http://localhost:8000/api/v1/system/health || exit 1
+
+CMD ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8000"]

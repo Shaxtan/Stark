@@ -1,0 +1,148 @@
+# ─────────────────────────────────────────────────────────────
+# STARK — Docker Compose (Phase 1 / MVP)
+# Services: nginx · dashboard · api · worker · postgres · redis · langfuse
+# See docs/MVP_TECHNICAL_SPEC.md §15 (Docker Architecture)
+# ─────────────────────────────────────────────────────────────
+name: stark
+
+services:
+  nginx:
+    image: nginx:1.27-alpine
+    restart: unless-stopped
+    depends_on: [api, dashboard]
+    ports:
+      - "80:80"
+      - "443:443"
+    volumes:
+      - ./nginx/personal-ai-os.conf:/etc/nginx/conf.d/default.conf:ro
+      - ./nginx/certs:/etc/nginx/certs:ro
+    networks: [stark-net]
+
+  dashboard:
+    build:
+      context: ../frontend
+      dockerfile: Dockerfile
+    restart: unless-stopped
+    depends_on: [api]
+    env_file:
+      - ../frontend/.env
+    # Publish to the host so http://localhost:3000 works directly. `expose` alone
+    # only makes the port reachable to other containers (nginx) on stark-net, not
+    # to the host — which is why localhost:3000 was connection-refused.
+    ports:
+      - "3000:3000"
+    expose:
+      - "3000"
+    networks: [stark-net]
+
+  api:
+    build:
+      context: ../backend
+      dockerfile: Dockerfile.api
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    env_file:
+      - ../backend/.env
+
+    # IMPORTANT: publish FastAPI to host machine
+    ports:
+      - "8000:8000"
+
+    expose:
+      - "8000"
+
+    networks: [stark-net]
+
+  worker:
+    # DISABLED BY DEFAULT (Phase 1, pre-agent-layer).
+    # scripts/run_worker.py and the agent stack it drives (agents/, scheduler/,
+    # policy/, integrations/) are still scaffolds ("structure only") and the
+    # entrypoint raises NotImplementedError. The worker is gated behind the
+    # "agents" profile so the substrate (api/postgres/redis/langfuse) runs
+    # cleanly. Re-enable once the News agent + reflection jobs are implemented:
+    #   docker compose --profile agents up [--scale worker=N]
+    profiles: ["agents"]
+    build:
+      context: ../backend
+      dockerfile: Dockerfile.worker
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    env_file:
+      - ../backend/.env
+    networks: [stark-net]
+
+  postgres:
+    image: pgvector/pgvector:pg16
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-stark}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-change-me}
+      POSTGRES_DB: ${POSTGRES_DB:-stark}
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+      - ./postgres/init:/docker-entrypoint-initdb.d:ro
+    ports:
+      - "5432:5432"
+    healthcheck:
+      test:
+        [
+          "CMD-SHELL",
+          "pg_isready -U ${POSTGRES_USER:-stark} -d ${POSTGRES_DB:-stark}"
+        ]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    networks: [stark-net]
+
+  redis:
+    image: redis:7-alpine
+    restart: unless-stopped
+    command: ["redis-server", "--appendonly", "yes"]
+    volumes:
+      - redisdata:/data
+    ports:
+      - "6379:6379"
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    networks: [stark-net]
+
+  langfuse:
+    # Pinned to the v2 line. `:latest` resolves to Langfuse v3, which requires
+    # ClickHouse + Redis + S3/blob storage (CLICKHOUSE_URL et al.) and crash-loops
+    # with the Postgres-only config below. v2 runs on Postgres alone and matches
+    # the DATABASE_URL/NEXTAUTH/SALT env provided here.
+    image: langfuse/langfuse:2
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      # Use a dedicated `langfuse` schema so Prisma migrates into its own empty
+      # namespace instead of the backend's Alembic-owned `public` schema (which
+      # otherwise fails with P3005 "schema is not empty"). The app's data is untouched.
+      DATABASE_URL: postgresql://${POSTGRES_USER:-stark}:${POSTGRES_PASSWORD:-change-me}@postgres:5432/${POSTGRES_DB:-stark}?schema=langfuse
+      NEXTAUTH_SECRET: ${LANGFUSE_NEXTAUTH_SECRET:-change-me}
+      NEXTAUTH_URL: ${LANGFUSE_HOST:-http://localhost:3001}
+      SALT: ${LANGFUSE_SALT:-change-me}
+    ports:
+      - "3001:3000"
+    networks: [stark-net]
+
+volumes:
+  pgdata:
+  redisdata:
+
+networks:
+  stark-net:
+    driver: bridge
